@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign document</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #e2e8f0; color: #0f172a; }
+    header { background: #0f172a; color: #fff; padding: 14px 20px; display: flex; align-items: center; justify-content: space-between; }
+    header h1 { font-family: Georgia, serif; font-size: 16px; margin: 0; }
+    header .meta { font-size: 11px; opacity: 0.6; }
+    #status { display: inline-block; padding: 3px 8px; border-radius: 3px; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; }
+    #status.pending { background: #c9a962; color: #fff; }
+    #status.signed { background: #047857; color: #fff; }
+    main { padding: 20px; max-width: 1100px; margin: 0 auto; }
+    .pdf-page { background: #fff; box-shadow: 0 2px 8px rgba(15,23,42,0.1); margin-bottom: 16px; position: relative; display: inline-block; }
+    .pdf-page canvas { display: block; }
+    .field {
+      position: absolute; border: 1px dashed #38bdf8; background: rgba(56,189,248,0.08);
+      cursor: pointer; display: flex; align-items: center; justify-content: center;
+      font-size: 10px; color: #0369a1; user-select: none; font-weight: 600;
+    }
+    .field.filled { border: 1px solid #047857; background: rgba(4,120,87,0.08); color: #047857; }
+    .field.filled img, .field.filled .text-value { max-width: 100%; max-height: 100%; }
+    .field .text-value { font-weight: 400; color: #0f172a; padding: 2px; overflow: hidden; }
+    #toolbar {
+      position: sticky; top: 0; background: #f8fafc; padding: 10px 16px;
+      border-bottom: 1px solid #cbd5e1; z-index: 10;
+      display: flex; align-items: center; gap: 12px; justify-content: space-between;
+    }
+    .progress { font-size: 12px; color: #475569; }
+    button {
+      background: #0f172a; color: #fff; border: 0; padding: 9px 18px;
+      border-radius: 5px; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    button.primary { background: #c9a962; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .modal-bg { position: fixed; inset: 0; background: rgba(15,23,42,0.6); display: flex; align-items: center; justify-content: center; z-index: 100; }
+    .modal { background: #fff; padding: 20px; border-radius: 8px; max-width: 540px; width: 90%; }
+    .modal h2 { margin: 0 0 8px; font-family: Georgia, serif; font-size: 18px; }
+    .pad { width: 100%; height: 200px; background: #fff; border: 1px solid #cbd5e1; border-radius: 4px; cursor: crosshair; }
+    .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+    .modal-actions button.secondary { background: #e2e8f0; color: #0f172a; }
+    .field-input { width: 100%; padding: 8px; border: 1px solid #cbd5e1; border-radius: 4px; font-size: 14px; }
+    .loading, .err { text-align: center; padding: 60px 20px; color: #64748b; font-size: 14px; }
+    .err { color: #b91c1c; }
+    .success { background: #047857; color: #fff; padding: 16px 20px; border-radius: 6px; margin: 20px 0; }
+    .footer { color: #94a3b8; font-size: 11px; text-align: center; padding: 20px; }
+  </style>
+</head>
+<body>
+
+<header>
+  <div>
+    <h1 id="firmName">Loam Signer</h1>
+    <div class="meta" id="docName"></div>
+  </div>
+  <span id="status" class="pending">PENDING</span>
+</header>
+
+<div id="root">
+  <div class="loading">Loading…</div>
+</div>
+
+<div class="footer">Powered by Loam Signer · The link is private; do not forward.</div>
+
+<!-- Field-fill modal -->
+<div id="modal" class="modal-bg" style="display:none">
+  <div class="modal">
+    <h2 id="modalTitle">Sign here</h2>
+    <p id="modalHint" style="font-size:12px;color:#64748b;margin:0 0 12px;">Draw your signature below.</p>
+    <div id="modalContent"></div>
+    <div class="modal-actions">
+      <button class="secondary" id="modalCancel">Cancel</button>
+      <button class="primary" id="modalSave">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- pdf.js for rendering -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.7.76/pdf.min.mjs" type="module"></script>
+
+<script type="module">
+import * as pdfjsLib from "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.7.76/pdf.min.mjs";
+pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.7.76/pdf.worker.min.mjs";
+
+const token = window.location.pathname.split("/").pop();
+const root = document.getElementById("root");
+let request = null;
+let fieldValues = {};   // fieldId -> value (string or data URL)
+let activeField = null; // currently editing field
+
+const fmtDate = d => new Date(d).toISOString().slice(0, 10);
+
+async function init() {
+  try {
+    const meta = await fetch(`/api/signatures/external/${token}`).then(r => {
+      if (!r.ok) throw new Error(`Lookup failed (${r.status})`);
+      return r.json();
+    });
+    request = meta;
+    document.getElementById("docName").textContent = meta.documentName + (meta.publicCode ? " · " + meta.publicCode : "");
+    if (meta.subject) {
+      document.getElementById("docName").textContent = meta.subject;
+    }
+    await renderPdf();
+  } catch (err) {
+    root.innerHTML = `<div class="err">${err.message}</div>`;
+  }
+}
+
+async function renderPdf() {
+  root.innerHTML = "";
+
+  const pdfData = await fetch(`/api/signatures/external/${token}/document`).then(r => r.arrayBuffer());
+  const pdf = await pdfjsLib.getDocument({ data: pdfData }).promise;
+
+  const main = document.createElement("main");
+  root.appendChild(main);
+
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const page = await pdf.getPage(i);
+    const viewport = page.getViewport({ scale: 1.4 });
+    const wrap = document.createElement("div");
+    wrap.className = "pdf-page";
+    const canvas = document.createElement("canvas");
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    wrap.appendChild(canvas);
+    await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+    main.appendChild(wrap);
+
+    // Overlay fields for this page
+    for (const f of (request.fields || []).filter(ff => ff.pageNumber === i)) {
+      addFieldOverlay(wrap, f, viewport);
+    }
+  }
+
+  renderToolbar();
+}
+
+function addFieldOverlay(pageWrap, f, viewport) {
+  const div = document.createElement("div");
+  div.className = "field";
+  div.style.left = (f.xPercent / 100 * viewport.width) + "px";
+  div.style.top = (f.yPercent / 100 * viewport.height) + "px";
+  div.style.width = (f.widthPercent / 100 * viewport.width) + "px";
+  div.style.height = (f.heightPercent / 100 * viewport.height) + "px";
+  div.dataset.fieldId = f.id;
+  div.dataset.type = f.type;
+  div.textContent = labelFor(f.type);
+  div.addEventListener("click", () => openModal(f, div));
+  pageWrap.appendChild(div);
+}
+
+function labelFor(type) {
+  switch (type) {
+    case "signature": return "✎ Sign";
+    case "initials": return "✎ Init";
+    case "date": return "📅 Date";
+    default: return "✎ Text";
+  }
+}
+
+function renderToolbar() {
+  let bar = document.getElementById("bottomBar");
+  if (bar) bar.remove();
+  bar = document.createElement("div");
+  bar.id = "bottomBar";
+  bar.style.cssText = "position:fixed;bottom:0;left:0;right:0;background:#0f172a;color:#fff;padding:14px 20px;display:flex;justify-content:space-between;align-items:center;z-index:50";
+  const required = request.fields.filter(f => f.required).length;
+  const filled = request.fields.filter(f => fieldValues[f.id] != null).length;
+  bar.innerHTML = `
+    <span class="progress" style="color:#fff">${filled}/${required} fields filled</span>
+    <button class="primary" id="submitBtn" ${filled < required ? "disabled" : ""}>Submit signed document</button>
+  `;
+  document.body.appendChild(bar);
+  document.getElementById("submitBtn").addEventListener("click", submitSigned);
+}
+
+function openModal(f, fieldDiv) {
+  activeField = { f, fieldDiv };
+  const modal = document.getElementById("modal");
+  const title = document.getElementById("modalTitle");
+  const hint = document.getElementById("modalHint");
+  const content = document.getElementById("modalContent");
+
+  switch (f.type) {
+    case "signature":
+      title.textContent = "Draw your signature";
+      hint.textContent = "Use mouse or touch — your strokes will be embedded in the PDF.";
+      content.innerHTML = `<canvas class="pad" id="pad" width="500" height="200"></canvas>
+        <div style="display:flex;justify-content:flex-end;margin-top:6px;">
+          <button class="secondary" id="padClear" style="font-size:11px;padding:4px 10px;">Clear</button>
+        </div>`;
+      setupPad();
+      break;
+    case "initials":
+      title.textContent = "Draw your initials";
+      hint.textContent = "Just your initials — same canvas, smaller.";
+      content.innerHTML = `<canvas class="pad" id="pad" width="500" height="180"></canvas>
+        <div style="display:flex;justify-content:flex-end;margin-top:6px;">
+          <button class="secondary" id="padClear" style="font-size:11px;padding:4px 10px;">Clear</button>
+        </div>`;
+      setupPad();
+      break;
+    case "date":
+      title.textContent = "Pick a date";
+      hint.textContent = "";
+      content.innerHTML = `<input type="date" class="field-input" id="dateInput" value="${fmtDate(new Date())}">`;
+      break;
+    case "text":
+      title.textContent = f.label || "Enter text";
+      hint.textContent = "";
+      content.innerHTML = `<input type="text" class="field-input" id="textInput" placeholder="Type here">`;
+      setTimeout(() => document.getElementById("textInput").focus(), 50);
+      break;
+  }
+  modal.style.display = "flex";
+}
+
+let padState = null;
+function setupPad() {
+  const pad = document.getElementById("pad");
+  const ctx = pad.getContext("2d");
+  ctx.lineWidth = 2;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = "#0f172a";
+
+  let drawing = false;
+  let last = null;
+  padState = { pad, ctx, hasInk: false };
+
+  function pos(e) {
+    const r = pad.getBoundingClientRect();
+    const x = (e.touches?.[0]?.clientX ?? e.clientX) - r.left;
+    const y = (e.touches?.[0]?.clientY ?? e.clientY) - r.top;
+    return { x: x * (pad.width / r.width), y: y * (pad.height / r.height) };
+  }
+
+  function down(e) { e.preventDefault(); drawing = true; last = pos(e); }
+  function move(e) {
+    if (!drawing) return;
+    e.preventDefault();
+    const p = pos(e);
+    ctx.beginPath();
+    ctx.moveTo(last.x, last.y);
+    ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+    last = p;
+    padState.hasInk = true;
+  }
+  function up() { drawing = false; last = null; }
+
+  pad.addEventListener("mousedown", down);
+  pad.addEventListener("mousemove", move);
+  pad.addEventListener("mouseup", up);
+  pad.addEventListener("mouseleave", up);
+  pad.addEventListener("touchstart", down);
+  pad.addEventListener("touchmove", move);
+  pad.addEventListener("touchend", up);
+
+  document.getElementById("padClear").addEventListener("click", () => {
+    ctx.clearRect(0, 0, pad.width, pad.height);
+    padState.hasInk = false;
+  });
+}
+
+document.getElementById("modalCancel").addEventListener("click", () => {
+  document.getElementById("modal").style.display = "none";
+  activeField = null;
+});
+
+document.getElementById("modalSave").addEventListener("click", () => {
+  if (!activeField) return;
+  const { f, fieldDiv } = activeField;
+  let value;
+
+  switch (f.type) {
+    case "signature":
+    case "initials":
+      if (!padState?.hasInk) return alert("Draw something first.");
+      value = padState.pad.toDataURL("image/png");
+      break;
+    case "date":
+      value = document.getElementById("dateInput").value;
+      break;
+    case "text":
+      value = document.getElementById("textInput").value.trim();
+      if (!value) return alert("Enter a value first.");
+      break;
+  }
+
+  fieldValues[f.id] = value;
+  fieldDiv.classList.add("filled");
+  fieldDiv.innerHTML = "";
+  if (f.type === "signature" || f.type === "initials") {
+    const img = document.createElement("img");
+    img.src = value;
+    fieldDiv.appendChild(img);
+  } else {
+    const span = document.createElement("span");
+    span.className = "text-value";
+    span.textContent = value;
+    fieldDiv.appendChild(span);
+  }
+
+  document.getElementById("modal").style.display = "none";
+  activeField = null;
+  renderToolbar();
+});
+
+async function submitSigned() {
+  const btn = document.getElementById("submitBtn");
+  btn.disabled = true;
+  btn.textContent = "Submitting…";
+
+  // Find first signature field as the "primary" signature image
+  const sig = request.fields.find(f => f.type === "signature" || f.type === "initials");
+  const primary = sig ? fieldValues[sig.id] : "";
+  const stringValues = {};
+  for (const k in fieldValues) stringValues[String(k)] = fieldValues[k];
+
+  try {
+    const r = await fetch(`/api/signatures/external/${token}/sign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        signatureImageBase64: primary,
+        fieldValues: stringValues,
+      }),
+    });
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({ message: "Unknown error" }));
+      throw new Error(err.message || `Status ${r.status}`);
+    }
+    document.getElementById("status").textContent = "SIGNED";
+    document.getElementById("status").className = "signed";
+    root.innerHTML = `<div class="success" style="margin:40px 20px;">
+      <h2 style="margin:0 0 8px;font-family:Georgia,serif;">Document signed</h2>
+      <p style="margin:0;">A copy has been emailed to you and to the sender. You can close this page.</p>
+    </div>`;
+    document.getElementById("bottomBar")?.remove();
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = "Submit signed document";
+    alert("Submit failed: " + err.message);
+  }
+}
+
+init();
+</script>
+
+</body>
+</html>
