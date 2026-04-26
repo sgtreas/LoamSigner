@@ -55,6 +55,7 @@
   <div>
     <h1 id="firmName">Loam Signer</h1>
     <div class="meta" id="docName"></div>
+    <div class="meta" id="signerInfo" style="margin-top:4px"></div>
   </div>
   <span id="status" class="pending">PENDING</span>
 </header>
@@ -103,6 +104,20 @@ async function init() {
     document.getElementById("docName").textContent = meta.documentName + (meta.publicCode ? " · " + meta.publicCode : "");
     if (meta.subject) {
       document.getElementById("docName").textContent = meta.subject;
+    }
+    // Multi-signer info
+    if (meta.coSigners && meta.coSigners.length > 1) {
+      const yourPos = (meta.yourSigningOrder ?? 0) + 1;
+      const total = meta.coSigners.length;
+      const others = meta.coSigners
+        .filter(c => !c.isYou)
+        .map(c => `${c.name} (${c.status})`)
+        .join(", ");
+      const modeLabel = meta.signingMode === "sequential" ? "in order" : "all at once";
+      document.getElementById("signerInfo").textContent =
+        `You're signer ${yourPos} of ${total} · signing ${modeLabel} · others: ${others}`;
+    } else if (meta.coSigners && meta.coSigners.length === 1) {
+      document.getElementById("signerInfo").textContent = "Single signer";
     }
     await renderPdf();
   } catch (err) {
@@ -338,9 +353,16 @@ async function submitSigned() {
     }
     document.getElementById("status").textContent = "SIGNED";
     document.getElementById("status").className = "signed";
+    const data2 = await r.json();
+    const finalized = data2.finalized;
+    const remaining = data2.remainingSigners ?? 0;
+    const headline = finalized ? "Document signed" : "Your portion is signed";
+    const detail = finalized
+      ? "A copy has been emailed to you and to all parties. You can close this page."
+      : `Thank you. ${remaining} more signer${remaining === 1 ? "" : "s"} to go before the document is finalized.`;
     root.innerHTML = `<div class="success" style="margin:40px 20px;">
-      <h2 style="margin:0 0 8px;font-family:Georgia,serif;">Document signed</h2>
-      <p style="margin:0;">A copy has been emailed to you and to the sender. You can close this page.</p>
+      <h2 style="margin:0 0 8px;font-family:Georgia,serif;">${headline}</h2>
+      <p style="margin:0;">${detail}</p>
     </div>`;
     document.getElementById("bottomBar")?.remove();
   } catch (err) {

@@ -16,11 +16,7 @@ import {
   StandardFonts,
   rgb,
 } from "pdf-lib";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+import { loadSealBytes, loadSealMime } from "./seal-asset.js";
 
 /**
  * Stamp signed values into the PDF.
@@ -40,13 +36,20 @@ export async function stampPdf(pdfBytes, fields, opts = {}) {
   const helv = await pdf.embedFont(StandardFonts.Helvetica);
   const helvBold = await pdf.embedFont(StandardFonts.HelveticaBold);
 
-  // Try to load the firm seal image for embedding next to signatures
+  // Try to load the firm seal image for embedding next to signatures.
+  // Honors custom-uploaded seal first; falls back to bundled default.
   let sealImage = null;
   try {
-    const sealPath = path.join(__dirname, "assets", "seal.png");
-    const sealBytes = fs.readFileSync(sealPath);
-    sealImage = await pdf.embedPng(sealBytes);
-  } catch {}
+    const sealBytes = loadSealBytes();
+    if (sealBytes) {
+      const mime = loadSealMime();
+      sealImage = mime.includes("jpeg") || mime.includes("jpg")
+        ? await pdf.embedJpg(sealBytes)
+        : await pdf.embedPng(sealBytes);
+    }
+  } catch (err) {
+    console.warn("[loam-signer] seal embed failed for signature badge:", err.message);
+  }
 
   const signedAt = new Date();
   const signedAtStr = signedAt.toLocaleDateString("en-US", {
@@ -167,6 +170,16 @@ async function embedDataURL(pdf, dataURL) {
   if (!m) return null;
   const fmt = m[1].toLowerCase();
   const buf = Buffer.from(m[2], "base64");
-  if (fmt === "png") return pdf.embedPng(buf);
-  return pdf.embedJpg(buf);
+  if (buf.length < 64) {
+    // Implausibly small — likely a placeholder, not a real signature image.
+    console.warn(`[loam-signer] skipping signature image: ${buf.length}B is too small to be a real PNG/JPEG`);
+    return null;
+  }
+  try {
+    if (fmt === "png") return await pdf.embedPng(buf);
+    return await pdf.embedJpg(buf);
+  } catch (err) {
+    console.warn(`[loam-signer] could not embed signature image:`, err.message);
+    return null;
+  }
 }

@@ -12,11 +12,7 @@
 import { PDFDocument, rgb, StandardFonts } from "pdf-lib";
 import { format } from "date-fns";
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+import { loadSealBytes, loadSealMime } from "./seal-asset.js";
 
 export const EVENT_LABELS = {
   created: "Signature Request Created",
@@ -183,12 +179,16 @@ export async function generateHistoryPdf(input) {
     }
   }
 
-  // ─── Embed the official seal image (PNG) on first page, top-right ───
+  // ─── Embed the official seal image on first page, top-right ───
+  // Honors custom-uploaded seal first; falls back to bundled default.
   const firstPage = pdf.getPage(0);
   try {
-    const sealPath = path.join(__dirname, "assets", "seal.png");
-    const sealBytes = fs.readFileSync(sealPath);
-    const sealImage = await pdf.embedPng(sealBytes);
+    const sealBytes = loadSealBytes();
+    if (!sealBytes) throw new Error("no seal asset available");
+    const mime = loadSealMime();
+    const sealImage = mime.includes("jpeg") || mime.includes("jpg")
+      ? await pdf.embedJpg(sealBytes)
+      : await pdf.embedPng(sealBytes);
 
     const sealSize = 140;
     const sealX = pageW - sealSize - 20;

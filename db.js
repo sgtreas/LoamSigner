@@ -89,7 +89,49 @@ if (!hasColumn("sign_requests", "seal_params")) {
 if (!hasColumn("sign_requests", "document_type")) {
   db.exec(`ALTER TABLE sign_requests ADD COLUMN document_type TEXT`);
 }
+if (!hasColumn("sign_requests", "signing_mode")) {
+  db.exec(`ALTER TABLE sign_requests ADD COLUMN signing_mode TEXT DEFAULT 'parallel'`);
+}
+if (!hasColumn("sign_requests", "finalized_at")) {
+  db.exec(`ALTER TABLE sign_requests ADD COLUMN finalized_at TEXT`);
+}
+if (!hasColumn("sign_fields", "recipient_id")) {
+  db.exec(`ALTER TABLE sign_fields ADD COLUMN recipient_id INTEGER`);
+}
 db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sign_requests_seal_uid ON sign_requests(seal_uid)`);
+
+// Per-recipient table for multi-signer flows. A single-recipient
+// request is just a degenerate case of one row here — same code path
+// for both, no special-casing.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sign_recipients (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id      INTEGER NOT NULL,
+    name            TEXT NOT NULL,
+    email           TEXT NOT NULL,
+    signing_order   INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'pending',  -- pending | signed | declined
+    access_token    TEXT NOT NULL UNIQUE,
+    signed_at       TEXT,
+    signature_image TEXT,
+    invited_at      TEXT,
+    created_at      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (request_id) REFERENCES sign_requests(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_sign_recipients_request ON sign_recipients(request_id);
+  CREATE INDEX IF NOT EXISTS idx_sign_recipients_token ON sign_recipients(access_token);
+`);
+
+// Backfill: any existing sign_requests row that doesn't have a
+// matching sign_recipients row gets one synthesized from its
+// recipient_name/recipient_email + access_token. Idempotent.
+db.exec(`
+  INSERT INTO sign_recipients (request_id, name, email, signing_order, status, access_token, signed_at, invited_at)
+  SELECT r.id, r.recipient_name, r.recipient_email, 0, r.status,
+         r.access_token, r.signed_at, r.created_at
+  FROM sign_requests r
+  WHERE NOT EXISTS (SELECT 1 FROM sign_recipients sr WHERE sr.request_id = r.id);
+`);
 
 // Sequence counter table for monotonic per-day UID numbering.
 db.exec(`
@@ -97,7 +139,38 @@ db.exec(`
     date_doctype TEXT PRIMARY KEY,
     next_seq     INTEGER NOT NULL
   );
+
+  -- Per-firm overrides for the canonical seal.png. Single-row store
+  -- keyed by 'seal' for now; could extend to multi-asset (header
+  -- logo, footer crest, etc.) later.
+  CREATE TABLE IF NOT EXISTS firm_assets (
+    key         TEXT PRIMARY KEY,
+    mime_type   TEXT NOT NULL,
+    blob        BLOB NOT NULL,
+    updated_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
 `);
+
+// ─── Firm assets API ─────────────────────────────────────────────────
+
+export function getFirmAsset(key) {
+  return db.prepare(`SELECT * FROM firm_assets WHERE key = ?`).get(key);
+}
+
+export function setFirmAsset(key, blob, mimeType) {
+  db.prepare(`
+    INSERT INTO firm_assets (key, blob, mime_type, updated_at)
+    VALUES (?, ?, ?, datetime('now'))
+    ON CONFLICT(key) DO UPDATE SET
+      blob = excluded.blob,
+      mime_type = excluded.mime_type,
+      updated_at = datetime('now')
+  `).run(key, blob, mimeType);
+}
+
+export function deleteFirmAsset(key) {
+  db.prepare(`DELETE FROM firm_assets WHERE key = ?`).run(key);
+}
 
 // ─── Queries ─────────────────────────────────────────────────────────
 
@@ -146,6 +219,82 @@ export function nextSequence(dateYYYYMMDD, docType) {
 
 export function getRequestBySealUid(uid) {
   return db.prepare(`SELECT * FROM sign_requests WHERE seal_uid = ?`).get(uid);
+}
+
+// ─── Multi-signer recipients ─────────────────────────────────────────
+
+export function insertRecipient({ requestId, name, email, signingOrder, accessToken }) {
+  const info = db.prepare(`
+    INSERT INTO sign_recipients (request_id, name, email, signing_order, access_token)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(requestId, name, email, signingOrder, accessToken);
+  return Number(info.lastInsertRowid);
+}
+
+export function getRecipientByToken(token) {
+  return db.prepare(`SELECT * FROM sign_recipients WHERE access_token = ?`).get(token);
+}
+
+export function getRecipientsForRequest(requestId) {
+  return db.prepare(`
+    SELECT * FROM sign_recipients
+    WHERE request_id = ?
+    ORDER BY signing_order ASC, id ASC
+  `).all(requestId);
+}
+
+export function markRecipientInvited(recipientId) {
+  db.prepare(`
+    UPDATE sign_recipients SET invited_at = datetime('now') WHERE id = ?
+  `).run(recipientId);
+}
+
+export function markRecipientSigned(recipientId, signatureImageBase64) {
+  db.prepare(`
+    UPDATE sign_recipients
+    SET status = 'signed',
+        signed_at = datetime('now'),
+        signature_image = ?
+    WHERE id = ?
+  `).run(signatureImageBase64 || null, recipientId);
+}
+
+export function markRecipientDeclined(recipientId) {
+  db.prepare(`
+    UPDATE sign_recipients SET status = 'declined' WHERE id = ?
+  `).run(recipientId);
+}
+
+/**
+ * Atomic finalization: only the FIRST caller for a given request
+ * succeeds. Returns true if this caller is the finalizer; false
+ * if another already won the race.
+ */
+export function tryFinalize(requestId) {
+  const result = db.prepare(`
+    UPDATE sign_requests
+    SET finalized_at = datetime('now')
+    WHERE id = ? AND finalized_at IS NULL
+  `).run(requestId);
+  return result.changes > 0;
+}
+
+export function getFieldsForRecipient(requestId, recipientId) {
+  // Recipients see fields explicitly assigned to them PLUS any
+  // unassigned fields (recipient_id IS NULL — legacy single-signer flow).
+  return db.prepare(`
+    SELECT * FROM sign_fields
+    WHERE request_id = ? AND (recipient_id = ? OR recipient_id IS NULL)
+    ORDER BY page_number ASC, y_percent ASC, x_percent ASC
+  `).all(requestId, recipientId);
+}
+
+/**
+ * Update a placed field's recipient_id assignment. Used during
+ * create when fields are pre-assigned via recipientIndex.
+ */
+export function setFieldRecipient(fieldId, recipientId) {
+  db.prepare(`UPDATE sign_fields SET recipient_id = ? WHERE id = ?`).run(recipientId, fieldId);
 }
 
 export function insertField({
