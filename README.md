@@ -25,8 +25,20 @@ If you have the Portal running, **don't** deploy this — Portal already does si
 - Multi-signer / sequential signing
 - TOTP / passwordless login (it's bearer-token auth only)
 - Custom branding beyond firm name + location
-- Audit-trail PDF generation (events are logged but no formal PDF)
 - Any of the Portal's other features (matters, billing, etc.) — those endpoints return empty arrays so Loam doesn't error
+
+## Certificate of Authenticity (NEW in v0.2)
+
+LoamSigner ships with a 1:1 port of the Portal's seal/audit system:
+
+- **Unique seal UID** per request: `TGLF-YYYYMMDD-DOCTYPE-NNNNN` (the prefix is configurable via `SEAL_PREFIX` env var; defaults to `TGLF` because that's the canonical implementation).
+- **Document hash**: SHA-256 of the original PDF stored at create time. Used to derive deterministic seal parameters and to power tamper-evident verification.
+- **Vector seal**: 6-layer composition (outer ring → security ring → guilloché → starburst → emblem → identifier plaque). Same algorithm as Portal's `seal-generator.ts`. Variation is unique per request; reproducible only with the UID + document hash.
+- **Audit-trail PDF**: full signature history rendered as a Letter-size PDF, with the firm's official seal image embedded top-right of page 1. Every page footer carries the SHA-256 verification hash + a `/verify/<uid>` URL.
+- **Public verify endpoints**:
+  - `GET /api/verify/:uid` — JSON contract identical to Portal's. Returns validity, status, public code, hash prefix, firm.
+  - `GET /verify/:uid` — human-readable page anyone can hit (no auth) to confirm a UID is in the registry.
+- **Mini seal badge** stamped under every signature (image + "Digitally signed by [Name]" + timestamp), matching Portal's signed PDFs.
 
 ## Setup
 

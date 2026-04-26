@@ -16,6 +16,11 @@ import {
   StandardFonts,
   rgb,
 } from "pdf-lib";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * Stamp signed values into the PDF.
@@ -34,6 +39,20 @@ export async function stampPdf(pdfBytes, fields, opts = {}) {
   const pdf = await PDFDocument.load(pdfBytes);
   const helv = await pdf.embedFont(StandardFonts.Helvetica);
   const helvBold = await pdf.embedFont(StandardFonts.HelveticaBold);
+
+  // Try to load the firm seal image for embedding next to signatures
+  let sealImage = null;
+  try {
+    const sealPath = path.join(__dirname, "assets", "seal.png");
+    const sealBytes = fs.readFileSync(sealPath);
+    sealImage = await pdf.embedPng(sealBytes);
+  } catch {}
+
+  const signedAt = new Date();
+  const signedAtStr = signedAt.toLocaleDateString("en-US", {
+    year: "numeric", month: "short", day: "numeric",
+    hour: "2-digit", minute: "2-digit",
+  });
 
   const pages = pdf.getPages();
 
@@ -64,18 +83,38 @@ export async function stampPdf(pdfBytes, fields, opts = {}) {
         height: drawH,
       });
 
-      // Tiny "Digitally signed by …" badge under the signature
-      const signerName = opts.signerName || "";
-      if (signerName) {
-        const badgeText = `Signed by ${signerName} · ${new Date().toISOString().slice(0, 10)}`;
-        page.drawText(badgeText, {
-          x: x,
-          y: y - 8,
-          size: 5.5,
-          font: helv,
-          color: rgb(0.4, 0.45, 0.5),
+      // ─── Verification badge below the signature ───
+      // Mini seal image + "Digitally signed by [Name]" + timestamp.
+      // Matches the Portal's pdf-signer.ts badge layout.
+      const badgeY = y - 2;
+      const badgeH = 22;
+      const sealSize = 18;
+      const nameStr = opts.signerName || "Signer";
+
+      page.drawRectangle({
+        x, y: badgeY - badgeH,
+        width: w, height: badgeH,
+        color: rgb(0.96, 0.97, 0.98),
+        borderColor: rgb(0.85, 0.85, 0.88),
+        borderWidth: 0.3,
+      });
+
+      if (sealImage) {
+        page.drawImage(sealImage, {
+          x: x + 2, y: badgeY - badgeH + 2,
+          width: sealSize, height: sealSize,
         });
       }
+
+      const textX = x + (sealImage ? sealSize + 4 : 4);
+      page.drawText(`Digitally signed by ${nameStr}`, {
+        x: textX, y: badgeY - 8,
+        size: 5.5, font: helvBold, color: rgb(0.06, 0.09, 0.16),
+      });
+      page.drawText(signedAtStr, {
+        x: textX, y: badgeY - 15,
+        size: 4.5, font: helv, color: rgb(0.4, 0.4, 0.45),
+      });
     } else if (field.type === "date") {
       const fontSize = Math.min(h * 0.7, 12);
       page.drawText(field.value, {

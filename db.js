@@ -66,25 +66,86 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_sign_events_request ON sign_events(request_id);
 `);
 
+// ─── Migrations ──────────────────────────────────────────────────────
+//
+// Add seal/audit columns if they don't exist yet. better-sqlite3's
+// CREATE TABLE IF NOT EXISTS won't add new columns to existing tables.
+// We probe with PRAGMA + ALTER TABLE ADD COLUMN when needed.
+
+function hasColumn(table, col) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+  return cols.some(c => c.name === col);
+}
+
+if (!hasColumn("sign_requests", "seal_uid")) {
+  db.exec(`ALTER TABLE sign_requests ADD COLUMN seal_uid TEXT`);
+}
+if (!hasColumn("sign_requests", "document_hash")) {
+  db.exec(`ALTER TABLE sign_requests ADD COLUMN document_hash TEXT`);
+}
+if (!hasColumn("sign_requests", "seal_params")) {
+  db.exec(`ALTER TABLE sign_requests ADD COLUMN seal_params TEXT`);
+}
+if (!hasColumn("sign_requests", "document_type")) {
+  db.exec(`ALTER TABLE sign_requests ADD COLUMN document_type TEXT`);
+}
+db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sign_requests_seal_uid ON sign_requests(seal_uid)`);
+
+// Sequence counter table for monotonic per-day UID numbering.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS uid_sequence (
+    date_doctype TEXT PRIMARY KEY,
+    next_seq     INTEGER NOT NULL
+  );
+`);
+
 // ─── Queries ─────────────────────────────────────────────────────────
 
 export function insertRequest({
   accessToken, publicCode, documentName, documentBlob,
   subject, customMessage, recipientName, recipientEmail, expiresAt,
+  sealUid = null, documentHash = null, sealParams = null, documentType = null,
 }) {
   const stmt = db.prepare(`
     INSERT INTO sign_requests (
       access_token, public_code, document_name, document_blob,
       subject, custom_message, recipient_name, recipient_email,
-      expires_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      expires_at, seal_uid, document_hash, seal_params, document_type
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const info = stmt.run(
     accessToken, publicCode, documentName, documentBlob,
     subject || null, customMessage || null, recipientName, recipientEmail,
     expiresAt || null,
+    sealUid, documentHash,
+    sealParams ? JSON.stringify(sealParams) : null,
+    documentType,
   );
   return Number(info.lastInsertRowid);
+}
+
+/**
+ * Get the next monotonic sequence number for (date, doctype). Used by
+ * UID generation so every request gets a unique 5-digit suffix that
+ * grows monotonically per (day, type). Resets implicitly when the
+ * date+type pair changes.
+ */
+export function nextSequence(dateYYYYMMDD, docType) {
+  const key = `${dateYYYYMMDD}-${docType}`;
+  const txn = db.transaction(() => {
+    const row = db.prepare(`SELECT next_seq FROM uid_sequence WHERE date_doctype = ?`).get(key);
+    const seq = row ? row.next_seq : 1;
+    db.prepare(`
+      INSERT INTO uid_sequence (date_doctype, next_seq) VALUES (?, ?)
+      ON CONFLICT(date_doctype) DO UPDATE SET next_seq = excluded.next_seq
+    `).run(key, seq + 1);
+    return seq;
+  });
+  return txn();
+}
+
+export function getRequestBySealUid(uid) {
+  return db.prepare(`SELECT * FROM sign_requests WHERE seal_uid = ?`).get(uid);
 }
 
 export function insertField({

@@ -29,9 +29,14 @@ import {
   getRequestById, getRequestByToken, listRequests,
   getFieldsForRequest, setFieldValue,
   markSigned, markVoided, getEvents,
+  nextSequence, getRequestBySealUid,
 } from "./db.js";
 import { stampPdf } from "./pdf-stamp.js";
 import { sendInvitation, sendSignedCopy } from "./email.js";
+import {
+  generateSealUid, sha256, computeSealParams, uidRegex,
+} from "./seal-generator.js";
+import { generateHistoryPdf } from "./history-pdf.js";
 
 const tokenAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 const newToken = customAlphabet(tokenAlphabet, 48);
@@ -228,8 +233,19 @@ router.post("/api/signatures", requireBearer, async (req, res) => {
     }
 
     const accessToken = newToken();
-    const publicCode = newPublicCode();
+    const publicCode = "GLF-" + newPublicCode();
     const documentName = (subject || "Signature request").replace(/[^\w\-. ]/g, "_") + ".pdf";
+
+    // Generate seal material — UID + document hash + deterministic
+    // seal parameters. Same algorithm as Portal so a request created
+    // here is verifiable with the same tooling.
+    const documentHash = sha256(pdfBuffer);
+    const docType = (subject || "DOC").replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 12) || "DOC";
+    const today = new Date();
+    const yyyymmdd = `${today.getFullYear()}${String(today.getMonth() + 1).padStart(2, "0")}${String(today.getDate()).padStart(2, "0")}`;
+    const sequence = nextSequence(yyyymmdd, docType);
+    const sealUid = generateSealUid(docType, today, sequence);
+    const sealParams = computeSealParams(sealUid, documentHash);
 
     const requestId = insertRequest({
       accessToken, publicCode, documentName,
@@ -237,6 +253,7 @@ router.post("/api/signatures", requireBearer, async (req, res) => {
       subject, customMessage,
       recipientName, recipientEmail,
       expiresAt: null,
+      sealUid, documentHash, sealParams, documentType: docType,
     });
 
     for (const f of fields) {
@@ -355,6 +372,138 @@ router.get("/api/documents/:id/download", requireBearer, (req, res) => {
   res.setHeader("Content-Disposition", `inline; filename="${row.document_name}"`);
   res.end(blob);
 });
+
+// Audit-trail PDF — the Certificate-of-Authenticity-bearing
+// formal document, generated on demand. Same shape Portal returns.
+router.get("/api/signatures/:id/history.pdf", requireBearer, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const row = getRequestById(id);
+    if (!row) return res.status(404).json({ message: "Not found" });
+    const events = getEvents(id);
+    const pdf = await generateHistoryPdf({
+      signatureRequestId: id,
+      publicCode: row.public_code,
+      sealUid: row.seal_uid,
+      documentHash: row.document_hash,
+      documentName: row.document_name,
+      recipientName: row.recipient_name,
+      recipientEmail: row.recipient_email,
+      status: row.status,
+      createdAt: row.created_at,
+      signedAt: row.signed_at,
+      events: events.map(e => ({
+        eventType: e.event_type,
+        occurredAt: e.occurred_at,
+        ipAddress: e.ip_address,
+        userAgent: e.user_agent,
+        metadata: e.metadata ? safeJSONParse(e.metadata) : null,
+      })),
+    });
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="audit-${row.seal_uid || id}.pdf"`);
+    res.end(pdf);
+  } catch (err) {
+    console.error("[loam-signer] history.pdf failed:", err);
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// Public verify endpoint. Anyone with a UID can confirm the request
+// exists in our registry and see basic non-sensitive metadata.
+// Matches the Portal's GET /api/verify/:uid contract exactly.
+router.get("/api/verify/:uid", (req, res) => {
+  const uid = req.params.uid;
+  if (!uidRegex().test(uid)) {
+    return res.status(400).json({ valid: false, message: "Invalid UID format" });
+  }
+  const row = getRequestBySealUid(uid);
+  if (!row) {
+    return res.status(404).json({ valid: false, message: "UID not found in registry" });
+  }
+  res.json({
+    valid: true,
+    sealUid: uid,
+    publicCode: row.public_code,
+    status: row.status,
+    createdAt: row.created_at,
+    signedAt: row.signed_at,
+    documentHashPrefix: row.document_hash ? row.document_hash.substring(0, 16) : null,
+    firm: process.env.FIRM_NAME || "Loam Signer",
+  });
+});
+
+// Tiny human-readable verify page. The audit-trail PDF's footer
+// links here. People scan/click the URL → land here → see the
+// JSON-equivalent rendered as plain text.
+router.get("/verify/:uid", (req, res) => {
+  const uid = req.params.uid;
+  if (!uidRegex().test(uid)) {
+    return res.status(400).type("html").send(verifyPage({
+      ok: false,
+      message: "That doesn't look like a valid certificate UID.",
+    }));
+  }
+  const row = getRequestBySealUid(uid);
+  if (!row) {
+    return res.status(404).type("html").send(verifyPage({
+      ok: false,
+      uid,
+      message: "This UID is not in the registry. Either it was never issued or the registry has been moved.",
+    }));
+  }
+  res.type("html").send(verifyPage({
+    ok: true,
+    uid,
+    publicCode: row.public_code,
+    status: row.status,
+    createdAt: row.created_at,
+    signedAt: row.signed_at,
+    documentName: row.document_name,
+    documentHashPrefix: row.document_hash ? row.document_hash.substring(0, 16) : null,
+    firm: process.env.FIRM_NAME || "Loam Signer",
+  }));
+});
+
+function verifyPage(data) {
+  const firm = data.firm || process.env.FIRM_NAME || "Loam Signer";
+  if (!data.ok) {
+    return `<!doctype html><html><body style="font-family:sans-serif;padding:40px;max-width:560px;margin:0 auto;color:#334155;">
+      <h1 style="font-family:Georgia,serif;color:#0f172a;">${escapeHtml(firm)}</h1>
+      <p style="color:#c9a962;font-size:11px;letter-spacing:1px;">CERTIFICATE VERIFICATION</p>
+      <h2 style="color:#b91c1c;">Not Verified</h2>
+      <p>${escapeHtml(data.message)}</p>
+      ${data.uid ? `<p style="font-family:monospace;color:#94a3b8;font-size:11px;">${escapeHtml(data.uid)}</p>` : ""}
+    </body></html>`;
+  }
+  return `<!doctype html><html><body style="font-family:sans-serif;padding:40px;max-width:560px;margin:0 auto;color:#334155;">
+    <h1 style="font-family:Georgia,serif;color:#0f172a;">${escapeHtml(firm)}</h1>
+    <p style="color:#c9a962;font-size:11px;letter-spacing:1px;">CERTIFICATE VERIFICATION</p>
+    <div style="background:#ecfdf5;border:1px solid #6ee7b7;padding:14px;border-radius:6px;margin:16px 0;">
+      <strong style="color:#047857;">✓ Verified</strong> — this UID is registered.
+    </div>
+    <table style="border-collapse:collapse;width:100%;font-size:13px;">
+      <tr><td style="color:#94a3b8;padding:6px 0;width:140px;">Certificate UID</td><td style="font-family:monospace;">${escapeHtml(data.uid)}</td></tr>
+      <tr><td style="color:#94a3b8;padding:6px 0;">Document code</td><td style="font-family:monospace;font-weight:600;">${escapeHtml(data.publicCode || "—")}</td></tr>
+      <tr><td style="color:#94a3b8;padding:6px 0;">Document</td><td>${escapeHtml(data.documentName || "—")}</td></tr>
+      <tr><td style="color:#94a3b8;padding:6px 0;">Status</td><td><strong style="color:${data.status === "signed" ? "#047857" : "#c9a962"};text-transform:uppercase;">${escapeHtml(data.status)}</strong></td></tr>
+      <tr><td style="color:#94a3b8;padding:6px 0;">Created</td><td>${escapeHtml(data.createdAt || "—")}</td></tr>
+      <tr><td style="color:#94a3b8;padding:6px 0;">Signed</td><td>${escapeHtml(data.signedAt || "—")}</td></tr>
+      ${data.documentHashPrefix ? `<tr><td style="color:#94a3b8;padding:6px 0;">SHA-256 prefix</td><td style="font-family:monospace;font-size:11px;">${escapeHtml(data.documentHashPrefix)}…</td></tr>` : ""}
+    </table>
+    <p style="color:#94a3b8;font-size:11px;margin-top:24px;">
+      Verifying this UID does not give access to the original document or signature image. To inspect the underlying audit trail, contact ${escapeHtml(firm)}.
+    </p>
+  </body></html>`;
+}
+
+function escapeHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
 
 // ─── External (public — what the recipient hits) ────────────────────
 
